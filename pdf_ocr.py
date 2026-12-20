@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-pdf_ocr.py — сканує та розпізнає PDF (або зображення), зберігає всі ілюстрації
-та формули і складає новий PDF з текстовим шаром, який можна виділяти,
-шукати, копіювати та редагувати.
+pdf_ocr.py — сканує та розпізнає PDF, DjVu, електронні книги та зображення,
+зберігає всі ілюстрації та формули і складає новий PDF з текстовим шаром,
+який можна виділяти, шукати, копіювати та редагувати.
+
+Вхідні формати (див. input_formats.py): PDF, DjVu, EPUB, MOBI, FB2, FB2.ZIP,
+XPS/OXPS, CBZ/ZIP зі сканами, JPG, PNG, TIFF, BMP, GIF, WEBP, JPEG 2000, PBM/PGM/PPM.
+Зміст (закладки) переноситься у PDF. Якщо DjVu вже має прихований текстовий
+шар, у режимі sandwich він використовується без повторного OCR.
 
 Два режими:
 
@@ -25,6 +30,7 @@ pdf_ocr.py — сканує та розпізнає PDF (або зображен
   python pdf_ocr.py scan.pdf
   python pdf_ocr.py scan.pdf -o result.pdf --mode rebuild --lang ukr+eng --txt
   python pdf_ocr.py photo.jpg --mode rebuild
+  python pdf_ocr.py book.djvu --pages 1-20
 """
 from __future__ import annotations
 
@@ -35,7 +41,8 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ProcessPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass, field
 
 import cv2
@@ -43,6 +50,9 @@ import numpy as np
 import pymupdf
 import pytesseract
 from PIL import Image
+
+import input_formats
+from input_formats import HiddenText, InputError
 
 # --------------------------------------------------------------------------- #
 #  Налаштування
@@ -135,7 +145,7 @@ def estimate_skew(img: np.ndarray, max_angle: float = 5.0) -> float:
 
 def deskew(img: np.ndarray) -> tuple[np.ndarray, float]:
     angle = estimate_skew(img)
-    if abs(angle) < 0.05:
+    if abs(angle) < 0.1:          # 0.05° — це крок пошуку, а не справжній нахил
         return img, 0.0
     h, w = img.shape[:2]
     paper = tuple(int(v) for v in np.percentile(img.reshape(-1, 3), 90, axis=0))
@@ -145,8 +155,7 @@ def deskew(img: np.ndarray) -> tuple[np.ndarray, float]:
     return out, angle
 
 
-def ocr_image(png_bytes: bytes, lang: str, psm: int) -> OcrPage:
-    img = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGB"))
+def ocr_array(img: np.ndarray, lang: str, psm: int) -> OcrPage:
     prep = preprocess_for_ocr(img)
     hocr = pytesseract.image_to_pdf_or_hocr(
         Image.fromarray(prep), lang=lang, extension="hocr",
@@ -396,75 +405,208 @@ def encode_crop(crop: np.ndarray, jpeg_quality: int) -> bytes:
 
 
 # --------------------------------------------------------------------------- #
+#  Обробка сторінок (виконується в паралельних процесах)
+# --------------------------------------------------------------------------- #
+
+MAX_RENDER_SIDE = 14000      # пікс.: захист від гігантських сторінок (плакати тощо)
+
+
+@dataclass
+class PagePlan:
+    """Результат rebuild-обробки сторінки: що і де розмістити на новій сторінці."""
+    width: int
+    height: int
+    dpi: float
+    angle: float
+    formula_lines: int
+    images: list            # [(bbox у пікселях, байти зображення)]
+    lines: list             # [(Line, [(Word, колір)])]
+
+    @property
+    def text(self) -> str:
+        return "\n".join(" ".join(w.text for w, _ in words) for _, words in self.lines)
+
+
+def _image_from(w: int, h: int, samples: bytes) -> np.ndarray:
+    return np.frombuffer(samples, np.uint8).reshape(h, w, 3)
+
+
+def job_sandwich(w: int, h: int, samples: bytes, lang: str, psm: int) -> OcrPage:
+    return ocr_array(_image_from(w, h, samples), lang, psm)
+
+
+def job_rebuild(w: int, h: int, samples: bytes, dpi: float, opts: dict) -> PagePlan:
+    img = _image_from(w, h, samples)
+    angle = 0.0
+    if opts["deskew"]:
+        img, angle = deskew(img)
+    ocr = ocr_array(img, opts["lang"], opts["psm"])
+    accepted, regions, nform = classify_page(
+        img, ocr, int(dpi), opts["conf_line"], opts["conf_word"])
+
+    # Ілюстрації та формули — вирізаємо з оригіналу (без розпізнаного тексту)
+    clean = whiten_background(img)
+    pad = max(1, int(dpi) // 150)
+    residual = clean.copy()
+    for _, wd in accepted:
+        x0, y0, x1, y1 = wd.bbox
+        residual[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad] = 255
+    images = []
+    m = max(2, int(dpi) // 100)
+    for (x0, y0, x1, y1) in regions:
+        x0, y0 = max(0, x0 - m), max(0, y0 - m)
+        x1, y1 = min(w, x1 + m), min(h, y1 + m)
+        images.append(((x0, y0, x1, y1),
+                       encode_crop(residual[y0:y1, x0:x1], opts["jpeg_quality"])))
+
+    # Справжній текст: слова по рядках, з кольором з оригіналу
+    lines: list = []
+    index: dict[int, int] = {}
+    for line, wd in accepted:
+        k = index.setdefault(id(line), len(lines))
+        if k == len(lines):
+            lines.append((line, []))
+        lines[k][1].append((wd, word_color(img, wd)))
+    return PagePlan(w, h, dpi, angle, nform, images, lines)
+
+
+# --------------------------------------------------------------------------- #
 #  Основний конвеєр
 # --------------------------------------------------------------------------- #
 
-def open_input(path: str, default_dpi: int) -> pymupdf.Document:
-    doc = pymupdf.open(path)
-    if doc.is_pdf:
-        return doc
-    # Зображення (jpg/png/tiff, у т.ч. багатосторінковий tiff):
-    # розмір сторінки — за DPI з файлу, або default_dpi, якщо його немає
-    out = pymupdf.open()
-    with Image.open(path) as im:
-        for n in range(getattr(im, "n_frames", 1)):
-            im.seek(n)
-            dpi = im.info.get("dpi", (0, 0))[0] or default_dpi
-            if dpi < 50:
-                dpi = default_dpi
-            w, h = im.size
-            if im.format == "JPEG":              # JPEG вставляємо як є, без перекодування
-                with open(path, "rb") as f:
-                    data = f.read()
+class InlineExecutor:
+    """Замінник пулу процесів для --jobs 1: виконує завдання одразу."""
+
+    def submit(self, fn, *args):
+        fut: Future = Future()
+        try:
+            fut.set_result(fn(*args))
+        except Exception as e:
+            fut.set_exception(e)
+        return fut
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False):
+        pass
+
+
+def text_state(page: pymupdf.Page) -> str:
+    """'visible' — є звичайний текст; 'hidden' — лише невидимий (старий OCR); 'none'."""
+    visible = hidden = 0
+    try:
+        for span in page.get_texttrace():
+            n = sum(1 for c in span["chars"] if c[0] > 32)
+            if span.get("type") == 3 or span.get("opacity", 1) == 0:
+                hidden += n
             else:
-                buf = io.BytesIO()
-                im.convert("RGB").save(buf, "PNG")
-                data = buf.getvalue()
-            page = out.new_page(width=w * 72 / dpi, height=h * 72 / dpi)
-            page.insert_image(page.rect, stream=data)
-    return out
+                visible += n
+    except Exception:
+        visible = len(page.get_text().strip())
+    if visible > 20:
+        return "visible"
+    return "hidden" if visible + hidden > 20 else "none"
 
 
-def render_page(page: pymupdf.Page, dpi: int) -> tuple[bytes, np.ndarray]:
-    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
-    arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy()
-    return pix.tobytes("png"), arr
+def render_for_ocr(page: pymupdf.Page, dpi: int):
+    side = max(page.rect.width, page.rect.height) * dpi / 72
+    eff = dpi * min(1.0, MAX_RENDER_SIDE / side) if side else dpi
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(eff / 72, eff / 72),
+                          colorspace=pymupdf.csRGB, alpha=False)
+    return pix.width, pix.height, pix.samples, eff
 
 
-def parse_pages(spec: str | None, n: int) -> list[int]:
-    if not spec:
-        return list(range(n))
-    out = []
-    for part in spec.split(","):
-        if "-" in part:
-            a, b = part.split("-")
-            out.extend(range(int(a) - 1, min(int(b), n)))
-        else:
-            out.append(int(part) - 1)
-    return [p for p in out if 0 <= p < n]
+def hidden_to_ocr(ht: HiddenText) -> OcrPage:
+    """Наявний текстовий шар (DjVu) → структура OCR для невидимого шару."""
+    lines = []
+    for lb, words in ht.lines:
+        h = max(1, lb[3] - lb[1])
+        # bbox рядка зазвичай включає виносні елементи (р, у, ф) → базова лінія трохи вище низу
+        lines.append(Line(bbox=lb, baseline=(0.0, -0.2 * h), x_size=float(h),
+                          words=[Word(t, wb, 100.0) for t, wb in words]))
+    return OcrPage(ht.width, ht.height, lines)
 
 
-def _ocr_worker(args):
-    idx, png, lang, psm = args
-    return idx, ocr_image(png, lang, psm)
+def add_invisible_text(page: pymupdf.Page, ocr: OcrPage, font, fontname, font_path) -> int:
+    if not ocr.lines:
+        return 0
+    page.insert_font(fontname=fontname, fontfile=font_path)
+    sc = page.rect.width / ocr.width           # пікселі → координати сторінки
+    n = 0
+    for line in ocr.lines:
+        for k, w in enumerate(line.words):
+            put_word(page, font, fontname, line, w, sc, render_mode=3,
+                     last=k == len(line.words) - 1)
+            n += 1
+    return n
+
+
+def compose_rebuild_page(out: pymupdf.Document, plan: PagePlan, font, fontname, font_path):
+    scale = 72.0 / plan.dpi
+    page = out.new_page(width=plan.width * scale, height=plan.height * scale)
+    page.insert_font(fontname=fontname, fontfile=font_path)
+    for (x0, y0, x1, y1), data in plan.images:
+        page.insert_image(pymupdf.Rect(x0 * scale, y0 * scale, x1 * scale, y1 * scale),
+                          stream=data)
+    n = 0
+    for line, words in plan.lines:
+        for k, (w, color) in enumerate(words):
+            put_word(page, font, fontname, line, w, scale, render_mode=0,
+                     color=color, last=k == len(words) - 1)
+            n += 1
+    return n
+
+
+class Status:
+    """Рядок стану, що перезаписується (\r). Без ANSI-кодів: працює і в старій консолі
+    Windows; якщо вивід перенаправлено у файл, проміжні рядки не друкуються."""
+
+    def __init__(self):
+        self.width = 0
+        self.tty = sys.stdout.isatty()
+
+    def show(self, msg: str):
+        if self.tty:
+            line = "  " + msg
+            print("\r" + line.ljust(self.width), end="", flush=True)
+            self.width = len(line)
+
+    def done(self, msg: str | None = None):
+        """Завершує рядок стану; msg (якщо є) лишається на екрані."""
+        if self.tty and self.width:
+            print("\r" + " " * self.width + "\r", end="")
+        self.width = 0
+        if msg is not None:
+            print("  " + msg, flush=True)
+
+
+def fmt_time(sec: float) -> str:
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec} с"
+    if sec < 3600:
+        return f"{sec // 60} хв {sec % 60:02d} с"
+    return f"{sec // 3600} год {sec % 3600 // 60:02d} хв"
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="OCR для PDF: зберігає ілюстрації та формули, додає редагований текстовий шар.")
-    ap.add_argument("input", help="вхідний PDF або зображення (jpg/png/tiff)")
+        description="OCR для PDF, DjVu, електронних книг і зображень: зберігає ілюстрації "
+                    "та формули, додає редагований текстовий шар.")
+    ap.add_argument("input", help="вхідний файл: " + input_formats.SUPPORTED_TEXT)
     ap.add_argument("-o", "--output", help="вихідний PDF (за замовч. <ім'я>_ocr.pdf)")
     ap.add_argument("-m", "--mode", choices=["sandwich", "rebuild"], default="sandwich",
                     help="sandwich — оригінал + невидимий текст; rebuild — справжній текст + "
                          "ілюстрації/формули як зображення (за замовч. sandwich)")
     ap.add_argument("-l", "--lang", default="ukr+eng",
                     help="мови Tesseract, напр. ukr+eng, ukr+rus+eng (за замовч. ukr+eng)")
-    ap.add_argument("--dpi", type=int, default=300, help="роздільність растеризації (300)")
+    ap.add_argument("--dpi", type=int, default=300,
+                    help="роздільність растеризації для OCR; кольорові сторінки DjVu "
+                         "також зменшуються до неї (300)")
     ap.add_argument("--psm", type=int, default=3, help="режим сегментації Tesseract (3)")
-    ap.add_argument("--pages", help="сторінки, напр. 1-3,7")
+    ap.add_argument("--pages", help="сторінки, напр. 1-3,7 або 10- (до кінця)")
     ap.add_argument("--force", action="store_true",
-                    help="(sandwich) розпізнавати й сторінки, що вже мають текст")
-    ap.add_argument("--font", help="TTF-шрифт для тексту (за замовч. DejaVu Sans)")
+                    help="розпізнати заново й сторінки, що вже мають текст "
+                         "(у т.ч. прихований текстовий шар DjVu)")
+    ap.add_argument("--font", help="TTF-шрифт для тексту (за замовч. DejaVu Serif)")
     ap.add_argument("--conf-line", type=float, default=55,
                     help="(rebuild) мін. середня впевненість рядка, нижче — рядок лишається зображенням")
     ap.add_argument("--conf-word", type=float, default=35,
@@ -476,8 +618,10 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1),
                     help="кількість паралельних процесів OCR")
     args = ap.parse_args()
+    args.jobs = max(1, args.jobs)
+    sandwich = args.mode == "sandwich"
 
-    if not os.path.exists(args.input):
+    if not os.path.isfile(args.input):
         sys.exit(f"Файл не знайдено: {args.input}")
     try:
         pytesseract.get_tesseract_version()
@@ -489,129 +633,162 @@ def main():
                  f"(apt install tesseract-ocr-<мова>)")
 
     out_path = args.output or os.path.splitext(args.input)[0] + "_ocr.pdf"
+    if os.path.abspath(out_path) == os.path.abspath(args.input):
+        sys.exit("Вихідний файл збігається з вхідним — вкажіть інший через -o")
     font_path, font = load_font(args.font)
-    src = open_input(args.input, args.dpi)
-    page_ids = parse_pages(args.pages, src.page_count)
-    scale = 72.0 / args.dpi
     t0 = time.time()
 
-    # 1. Рендеринг сторінок
-    rendered: dict[int, tuple[bytes, np.ndarray]] = {}
-    jobs = []
-    skipped = set()
-    for i in page_ids:
-        page = src[i]
-        if args.mode == "sandwich" and not args.force and len(page.get_text().strip()) > 20:
-            skipped.add(i)
-            continue
-        if args.mode == "sandwich" and page.rotation:
-            page.remove_rotation()
-        png, arr = render_page(page, args.dpi)
-        if args.mode == "rebuild" and not args.no_deskew:
-            arr, ang = deskew(arr)
-            if ang:
-                print(f"  стор. {i + 1}: вирівняно нахил {ang:+.2f}°")
-                buf = io.BytesIO()
-                Image.fromarray(arr).save(buf, "PNG")
-                png = buf.getvalue()
-        rendered[i] = (png, arr)
-        jobs.append((i, png, args.lang, args.psm))
+    status = Status()
 
-    # 2. OCR (паралельно)
-    results: dict[int, OcrPage] = {}
-    if args.jobs > 1 and len(jobs) > 1:
-        os.environ["OMP_THREAD_LIMIT"] = "1"
-        with ProcessPoolExecutor(max_workers=args.jobs) as ex:
-            for n, (idx, res) in enumerate(ex.map(_ocr_worker, jobs), 1):
-                results[idx] = res
-                print(f"  OCR {n}/{len(jobs)}", end="\r", flush=True)
-    else:
-        for n, job in enumerate(jobs, 1):
-            idx, res = _ocr_worker(job)
-            results[idx] = res
-            print(f"  OCR {n}/{len(jobs)}", end="\r", flush=True)
-    print()
+    # 1. Читання вхідного файлу (будь-який формат → PDF)
+    try:
+        loaded = input_formats.load(args.input, pages=args.pages, dpi=args.dpi,
+                                    jpeg_quality=args.jpeg_quality, jobs=args.jobs,
+                                    progress=status.show)
+    except InputError as e:
+        status.done()
+        sys.exit(str(e))
+    src = loaded.doc
+    n = src.page_count
+    info = f"Формат: {loaded.kind}, сторінок: {n}"
+    if loaded.toc:
+        info += f", закладок: {len(loaded.toc)}"
+    if loaded.hidden_text:
+        info += f", прихований текст на {len(loaded.hidden_text)} стор."
+    status.done(info)
+    for note in loaded.notes:
+        print(f"  ! {note}")
 
-    # 3. Складання PDF
-    fontname = "OCRFont"
-    txt_pages: list[str] = []
-    stats = {"words": 0, "images": 0, "formula_lines": 0}
-
-    if args.mode == "sandwich":
-        out = src
-        if args.pages:
-            out.select(page_ids)
-            page_map = {old: new for new, old in enumerate(page_ids)}
+    # 2. Що робити з кожною сторінкою
+    actions = []
+    for i in range(n):
+        state = text_state(src[i])
+        if not args.force and (state == "visible" or (sandwich and state == "hidden")):
+            actions.append("keep")             # уже має текстовий шар
+        elif sandwich and not args.force and i in loaded.hidden_text:
+            actions.append("hidden")           # прихований текст DjVu — без OCR
         else:
-            page_map = {i: i for i in page_ids}
-        for i in page_ids:
-            page = out[page_map[i]]
-            if i in skipped:
-                txt_pages.append(page.get_text())
-                continue
-            ocr = results[i]
-            page.insert_font(fontname=fontname, fontfile=font_path)
-            # масштаб: пікселі рендера → координати сторінки
-            sc_x = page.rect.width / ocr.width
-            for line in ocr.lines:
-                for k, w in enumerate(line.words):
-                    put_word(page, font, fontname, line, w, sc_x, render_mode=3,
-                             last=k == len(line.words) - 1)
-                    stats["words"] += 1
-            txt_pages.append("\n".join(l.text for l in ocr.lines))
+            actions.append("ocr")
+    n_ocr = actions.count("ocr")
+    # Шрифти оригіналу не чіпаємо: субсетуємо лише якщо інших шрифтів немає
+    out_pages = range(n) if sandwich else [i for i in range(n) if actions[i] == "keep"]
+    had_fonts = any(src[i].get_fonts() for i in out_pages)
+
+    # 3. OCR і складання PDF: сторінки йдуть потоком, у пам'яті — лише кілька
+    out = src if sandwich else pymupdf.open()
+    fontname = "OCRFont"
+    txt_pages = [""] * n
+    stats = dict(words=0, images=0, formula_lines=0, keep=0, hidden=0, deskewed=0)
+    failed: list[str] = []
+    max_angle = 0.0
+    opts = dict(lang=args.lang, psm=args.psm, conf_line=args.conf_line,
+                conf_word=args.conf_word, deskew=not args.no_deskew,
+                jpeg_quality=args.jpeg_quality)
+    if args.jobs > 1 and n_ocr > 1:
+        os.environ["OMP_THREAD_LIMIT"] = "1"
+        ex = ProcessPoolExecutor(max_workers=min(args.jobs, n_ocr))
     else:
-        out = pymupdf.open()
-        for i in page_ids:
-            _, arr = rendered[i]
-            ocr = results[i]
-            accepted, regions, nform = classify_page(
-                arr, ocr, args.dpi, args.conf_line, args.conf_word)
-            stats["formula_lines"] += nform
-            h, w_ = arr.shape[:2]
-            page = out.new_page(width=w_ * scale, height=h * scale)
-            page.insert_font(fontname=fontname, fontfile=font_path)
+        ex = InlineExecutor()
 
-            # 3a. Ілюстрації та формули — вирізаємо з оригіналу (без розпізнаного тексту)
-            clean = whiten_background(arr)
-            pad = max(1, args.dpi // 150)
-            residual = clean.copy()
-            for _, w in accepted:
-                x0, y0, x1, y1 = w.bbox
-                residual[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad] = 255
-            for (x0, y0, x1, y1) in regions:
-                m = max(2, args.dpi // 100)
-                x0, y0 = max(0, x0 - m), max(0, y0 - m)
-                x1, y1 = min(w_, x1 + m), min(h, y1 + m)
-                crop = residual[y0:y1, x0:x1]
-                rect = pymupdf.Rect(x0 * scale, y0 * scale, x1 * scale, y1 * scale)
-                page.insert_image(rect, stream=encode_crop(crop, args.jpeg_quality))
-                stats["images"] += 1
+    def submit(i: int) -> Future:
+        try:
+            page = src[i]
+            if sandwich and page.rotation:
+                page.remove_rotation()
+            w, h, samples, dpi = render_for_ocr(page, args.dpi)
+            if sandwich:
+                return ex.submit(job_sandwich, w, h, samples, args.lang, args.psm)
+            return ex.submit(job_rebuild, w, h, samples, dpi, opts)
+        except Exception as e:                  # пошкоджена сторінка: обробимо як невдалу
+            fut: Future = Future()
+            fut.set_exception(e)
+            return fut
 
-            # 3b. Справжній текст
-            by_line: dict[int, list[Word]] = {}
-            lines_ref: dict[int, Line] = {}
-            for line, w in accepted:
-                by_line.setdefault(id(line), []).append(w)
-                lines_ref[id(line)] = line
-            page_text = []
-            for lid, words in by_line.items():
-                line = lines_ref[lid]
-                for k, w in enumerate(words):
-                    put_word(page, font, fontname, line, w, scale, render_mode=0,
-                             color=word_color(arr, w), last=k == len(words) - 1)
-                    stats["words"] += 1
-                page_text.append(" ".join(w.text for w in words))
-            txt_pages.append("\n".join(page_text))
+    pending: deque = deque()
+    nxt = done_ocr = 0
+    t_ocr = time.time()
+    try:
+        while nxt < n or pending:
+            while nxt < n and len(pending) < 2 * args.jobs + 1:
+                pending.append((nxt, submit(nxt) if actions[nxt] == "ocr" else None))
+                nxt += 1
+            i, fut = pending.popleft()
+            action = actions[i]
+            if action == "keep":
+                if not sandwich:
+                    out.insert_pdf(src, from_page=i, to_page=i)
+                txt_pages[i] = src[i].get_text()
+                stats["keep"] += 1
+            elif action == "hidden":
+                ocr = hidden_to_ocr(loaded.hidden_text[i])
+                stats["words"] += add_invisible_text(src[i], ocr, font, fontname, font_path)
+                txt_pages[i] = "\n".join(line.text for line in ocr.lines)
+                stats["hidden"] += 1
+            else:
+                try:
+                    res = fut.result()
+                except Exception as e:          # одна сторінка не зупиняє всю книгу
+                    failed.append(f"стор. {loaded.page_numbers[i]}: {type(e).__name__}: {e}")
+                    if not sandwich:
+                        out.insert_pdf(src, from_page=i, to_page=i)
+                    done_ocr += 1
+                    continue
+                if sandwich:
+                    stats["words"] += add_invisible_text(src[i], res, font, fontname, font_path)
+                    txt_pages[i] = "\n".join(line.text for line in res.lines)
+                else:
+                    stats["words"] += compose_rebuild_page(out, res, font, fontname, font_path)
+                    stats["images"] += len(res.images)
+                    stats["formula_lines"] += res.formula_lines
+                    if res.angle:
+                        stats["deskewed"] += 1
+                        max_angle = max(max_angle, abs(res.angle))
+                    txt_pages[i] = res.text
+                done_ocr += 1
+            msg = f"стор. {i + 1}/{n}"
+            if n_ocr and done_ocr:
+                rate = (time.time() - t_ocr) / done_ocr
+                msg += f" · OCR {done_ocr}/{n_ocr}, {rate:.1f} с/стор."
+                if done_ocr < n_ocr:
+                    msg += f", залишилось ≈ {fmt_time(rate * (n_ocr - done_ocr))}"
+            status.show(msg)
+    except KeyboardInterrupt:
+        status.done("Перервано.")
+        ex.shutdown(wait=False, cancel_futures=True)
+        sys.exit(130)
+    ex.shutdown()
+    status.done()
 
-    out.subset_fonts()
+    # 4. Зміст, метадані, збереження
+    if not sandwich:
+        if loaded.toc:
+            out.set_toc(loaded.toc)
+        md = {k: v for k, v in (src.metadata or {}).items()
+              if k in ("title", "author", "subject", "keywords") and v}
+        if md:
+            out.set_metadata(md)
+    if not had_fonts:
+        out.subset_fonts()
     out.save(out_path, garbage=4, deflate=True)
-    print(f"Готово: {out_path}  ({len(page_ids)} стор., {time.time() - t0:.1f} с)")
+
+    print(f"Готово: {out_path}  ({n} стор., {fmt_time(time.time() - t0)})")
     print(f"  слів у текстовому шарі: {stats['words']}")
-    if skipped:
-        print(f"  пропущено сторінок з наявним текстом: {len(skipped)} (див. --force)")
-    if args.mode == "rebuild":
+    if stats["hidden"]:
+        print(f"  використано наявний текстовий шар DjVu: {stats['hidden']} стор. "
+              f"(--force — розпізнати заново)")
+    if stats["keep"]:
+        print(f"  сторінок, що вже мали текст (лишено без змін): {stats['keep']} (див. --force)")
+    if not sandwich:
         print(f"  ілюстрацій/формул збережено як зображення: {stats['images']} "
               f"(рядків-формул: {stats['formula_lines']})")
+        if stats["deskewed"]:
+            print(f"  вирівняно нахил: {stats['deskewed']} стор. (до {max_angle:.2f}°)")
+    if loaded.toc:
+        print(f"  закладок (зміст): {len(loaded.toc)}")
+    if failed:
+        print(f"  ! не вдалося розпізнати {len(failed)} стор. (лишено без OCR):")
+        for f in failed[:10]:
+            print(f"      {f}")
     if args.txt:
         txt_path = os.path.splitext(out_path)[0] + ".txt"
         with open(txt_path, "w", encoding="utf-8") as f:
